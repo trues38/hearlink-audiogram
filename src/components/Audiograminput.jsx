@@ -1,3 +1,7 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import jsPDF from "jspdf";
+import html2canvas from "html2canvas"; // TODO: UI 전체 PDF 캡처용 (추후 사용 예정)
+
 /**
  * 🎧 보청기 CRM 청력도 입력 시스템 (React + Canvas)
  * --------------------------------------------------------
@@ -9,52 +13,68 @@
  * ✅ HearLink SaaS 내 고객별 청력 입력용 컴포넌트
  */
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
-
-// === 1. 주파수 및 데시벨 기본 값 설정 ===
 const FREQS = [125, 250, 500, 1000, 2000, 4000, 8000];
 const DBS = [-10, -5, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120];
-
-// === 타입 정의 (설명용, 타입스크립트와 유사한 주석) ===
-// Freq: 주파수 값, Db: 데시벨 값
-// Point: 각 귀별로 저장되는 { frequency, db } 구조
-// Ear: 왼쪽(left) / 오른쪽(right) 구분
-/**
- * Freq: number (Hz)
- * Db: number (dB)
- * Point: { frequency: Freq, db: Db }
- * Ear: "left" | "right"
- */
-
-// === 캔버스 내부 여백 설정 (좌표 그릴 때 기준선 확보용) ===
-const padding = { top: 40, right: 40, bottom: 64, left: 80 };
-
-// === 클릭 인식 허용 오차 (픽셀 단위) ===
+const PADDING = { top: 40, right: 40, bottom: 64, left: 80 };
 const HIT_TOLERANCE_PX = 12;
 
+// === 2. 타입 정의 (JSDoc) ===
+/**
+ * @typedef {number} Freq - 주파수 (Hz)
+ * @typedef {number} Db - 데시벨 (dB)
+ * @typedef {{frequency: Freq, db: Db}} Point - 청력 포인트
+ * @typedef {"left" | "right"} Ear - 귀 구분
+ * @typedef {"AC" | "BC" | "UA"} TestType - 검사 종류 (기도/골도/무응답)
+ * @typedef {{AC: Point[], BC: Point[], UA: Point[]}} EarData - 귀별 데이터
+ */
+
 export default function AudiogramInput() {
-  // === 2. 상태 관리 (각 귀별 데이터 및 현재 선택 귀/검사 종류) ===
-  // AC: 기도, BC: 골도, UA: 무응답
-  const [leftAC, setLeftAC] = useState([]);
-  const [rightAC, setRightAC] = useState([]);
-  const [leftBC, setLeftBC] = useState([]);
-  const [rightBC, setRightBC] = useState([]);
-  const [leftUA, setLeftUA] = useState([]);
-  const [rightUA, setRightUA] = useState([]);
-  const [selectedEar, setSelectedEar] = useState("left"); // "left" | "right"
-  const [selectedTest, setSelectedTest] = useState("AC"); // "AC" | "BC" | "UA"
+  // === 3. State 통합 (단일 객체로 관리) ===
+  const [data, setData] = useState({
+    left: { AC: [], BC: [], UA: [] },
+    right: { AC: [], BC: [], UA: [] }
+  });
+  const [selectedEar, setSelectedEar] = useState("left");
+  const [selectedTest, setSelectedTest] = useState("AC");
 
-  // === 캔버스 및 크기 관리 ===
-  const wrapRef = useRef(null);   // 부모 div 레퍼런스
-  const canvasRef = useRef(null); // 캔버스 DOM 레퍼런스
-  // 더 작은 기본 크기 (타이트 레이아웃)
-  // 더 컴팩트하게: Noah 스타일로 외곽 마진 축소
-  const [cssSize, setCssSize] = useState({ width: 560, height: 420 }); // 캔버스 크기 상태
-
-  // === 드래그 상태 저장 (현재 드래그 중인 포인트 및 귀) ===
+  // === 4. Refs ===
+  const wrapRef = useRef(null);
+  const canvasRef = useRef(null);
   const draggingRef = useRef(null);
 
-  // === 로그 스케일 변환 (주파수 축의 비선형 간격 보정용) ===
+  // === 5. 캔버스 크기 관리 ===
+  const [cssSize, setCssSize] = useState({ width: 560, height: 420 });
+
+  // === 6. 유틸리티: 데이터 접근 헬퍼 (중복 코드 제거) ===
+  /**
+   * 특정 귀/검사 종류의 데이터를 가져옴
+   * @param {Ear} ear 
+   * @param {TestType} test 
+   * @returns {Point[]}
+   */
+  const getData = useCallback((ear, test) => {
+    return data[ear][test];
+  }, [data]);
+
+  /**
+   * 특정 귀/검사 종류의 데이터를 업데이트
+   * @param {Ear} ear 
+   * @param {TestType} test 
+   * @param {Point[]} newData 
+   */
+  const updateData = useCallback((ear, test, newData) => {
+    setData(prev => ({
+      ...prev,
+      [ear]: {
+        ...prev[ear],
+        [test]: newData
+      }
+    }));
+  }, []);
+
+  // === 7. 좌표 변환 로직 (메모이제이션) ===
+  
+  // 로그 스케일 변환 (주파수)
   const freqPos01 = useMemo(() => {
     const minL = Math.log10(FREQS[0]);
     const maxL = Math.log10(FREQS[FREQS.length - 1]);
@@ -62,34 +82,34 @@ export default function AudiogramInput() {
     return FREQS.map((f) => to01(f));
   }, []);
 
-  // === 차트 영역 계산 (NOAH 스타일: 상하/좌우 마진 조정, 내부 박스 비율 개선) ===
+  // 차트 영역 계산
   const chartRect = useMemo(() => {
-    const innerW = cssSize.width - padding.left - padding.right;
-    const innerH = cssSize.height - padding.top - padding.bottom;
-    // 더 꽉 차게: 내부 박스 비율 확대 및 살짝 위로 이동
-    const side = Math.min(innerW, innerH) * 0.9; // expand internal box within canvas
-    const x = padding.left + (innerW - side) / 2;
-    const y = padding.top + (innerH - side) / 2 - 10; // slight upward shift
+    const innerW = cssSize.width - PADDING.left - PADDING.right;
+    const innerH = cssSize.height - PADDING.top - PADDING.bottom;
+    const side = Math.min(innerW, innerH) * 0.9;
+    const x = PADDING.left + (innerW - side) / 2;
+    const y = PADDING.top + (innerH - side) / 2 - 10;
     return { x, y, w: side, h: side };
   }, [cssSize]);
 
-  // === 주파수(f)와 데시벨(db)을 실제 캔버스 좌표로 변환 ===
-  // 좌우/상하 2% 마진으로 살짝 여유 있게 (이전 버전처럼)
-  const freqToX = (f) => {
+  // 주파수 → X좌표
+  const freqToX = useCallback((f) => {
     const index = FREQS.indexOf(f);
     const t = index / (FREQS.length - 1);
-    const marginRatio = 0.02; // 여백 소폭 증가
+    const marginRatio = 0.02;
     return chartRect.x + (marginRatio + t * (1 - 2 * marginRatio)) * chartRect.w;
-  };
-  const dbToY = (db) => {
+  }, [chartRect]);
+
+  // 데시벨 → Y좌표
+  const dbToY = useCallback((db) => {
     const index = DBS.indexOf(db);
     const t = index / (DBS.length - 1);
-    const marginRatio = 0.02; // 여백 소폭 증가
+    const marginRatio = 0.02;
     return chartRect.y + (marginRatio + t * (1 - 2 * marginRatio)) * chartRect.h;
-  };
+  }, [chartRect]);
 
-  // === 좌표에서 가장 가까운 주파수 찾기 ===
-  const xyToNearestFreq = (x) => {
+  // X좌표 → 가장 가까운 주파수
+  const xyToNearestFreq = useCallback((x) => {
     const xs = FREQS.map((f) => freqToX(f));
     let bestI = 0;
     let bestD = Infinity;
@@ -101,20 +121,23 @@ export default function AudiogramInput() {
       }
     });
     return FREQS[bestI];
-  };
+  }, [freqToX]);
 
-  // === Y좌표를 가장 가까운 데시벨로 변환 ===
-  const yToNearestDb = (y) => {
+  // Y좌표 → 가장 가까운 데시벨
+  const yToNearestDb = useCallback((y) => {
     const t = (y - chartRect.y) / chartRect.h;
     const idx = Math.round(t * (DBS.length - 1));
     const c = Math.max(0, Math.min(DBS.length - 1, idx));
     return DBS[c];
-  };
+  }, [chartRect]);
 
-  // === 해당 주파수·데시벨을 캔버스 좌표로 반환 ===
-  const getCanvasPt = (f, db) => ({ x: freqToX(f), y: dbToY(db) });
+  // 포인트 → 캔버스 좌표
+  const getCanvasPt = useCallback((f, db) => ({ 
+    x: freqToX(f), 
+    y: dbToY(db) 
+  }), [freqToX, dbToY]);
 
-  // === 리사이즈 감지 (부모 div 크기에 따라 캔버스 자동 리사이징) ===
+  // === 8. 캔버스 리사이징 (HiDPI 대응) ===
   useEffect(() => {
     if (!wrapRef.current) return;
     const obs = new ResizeObserver((entries) => {
@@ -127,7 +150,6 @@ export default function AudiogramInput() {
     return () => obs.disconnect();
   }, []);
 
-  // === HiDPI (고해상도) 디스플레이 대응 ===
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -138,16 +160,10 @@ export default function AudiogramInput() {
     canvas.height = Math.floor(cssSize.height * dpr);
     const ctx = canvas.getContext("2d");
     if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    draw();
   }, [cssSize]);
 
-  // === 데이터가 변경될 때마다 캔버스 다시 그리기 ===
-  useEffect(() => {
-    draw();
-  }, [leftAC, rightAC, leftBC, rightBC, leftUA, rightUA]);
-
-  // === 메인 캔버스 그리기 함수 ===
-  const draw = () => {
+  // === 9. 캔버스 그리기 (useCallback으로 최적화) ===
+  const draw = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -162,7 +178,7 @@ export default function AudiogramInput() {
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, W, H);
 
-    // === 그리드 선 (NOAH 스타일: 얇고 밝은 선, 간격 개선) ===
+    // === 그리드 선 ===
     ctx.strokeStyle = "#dcdcdc";
     ctx.lineWidth = 1;
     FREQS.forEach((f) => {
@@ -177,7 +193,7 @@ export default function AudiogramInput() {
       ctx.beginPath();
       ctx.moveTo(x, vy);
       ctx.lineTo(x + w, vy);
-      if (db % 10 !== 0) { // 5dB minor line
+      if (db % 10 !== 0) {
         ctx.strokeStyle = '#efefef';
         ctx.lineWidth = 0.5;
       } else {
@@ -193,45 +209,37 @@ export default function AudiogramInput() {
     ctx.strokeRect(x, y, w, h);
     ctx.fillStyle = "#000";
     ctx.font = "12px Arial";
-    // --- x축 숫자 레이블 ---
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     FREQS.forEach((f) => {
-      ctx.fillText(`${f}Hz`, freqToX(f), y + h + 4); // 숫자와 라인 거의 붙게
+      ctx.fillText(`${f}Hz`, freqToX(f), y + h + 4);
     });
-    // --- y축 숫자 레이블 ---
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     DBS.forEach((db) => {
-      if (db % 10 === 0) ctx.fillText(`${db}dB`, x - 8, dbToY(db)); // 숫자와 라인 거의 붙게
+      if (db % 10 === 0) ctx.fillText(`${db}dB`, x - 8, dbToY(db));
     });
-    // --- 한글 축 라벨: 숫자와 밀착 정렬 ---
     ctx.font = "bold 14px Arial";
-    // x축 한글 라벨: 숫자와 거의 붙게
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    ctx.fillText("주파수 (Hz)", W / 2, y + h + 28); // x축 숫자 바로 아래
-    // y축 한글 라벨: 숫자와 거의 붙게
+    ctx.fillText("주파수 (Hz)", W / 2, y + h + 28);
     ctx.save();
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.translate(x - 44, y + h / 2); // y축 숫자 바로 왼쪽
+    ctx.translate(x - 60, y + h / 2); // previously -44 → -60 for better spacing
     ctx.rotate(-Math.PI / 2);
     ctx.fillText("청력 역치 (dB HL)", 0, 0);
     ctx.restore();
 
     // === 데이터 시리즈 그리기 ===
-    // drawSeries(data, color, shape, lineStyle)
-    const drawSeries = (data, color, shape, lineStyle = "solid", options = {}) => {
-      const sorted = [...data].sort((a, b) => a.frequency - b.frequency);
+    const drawSeries = (points, color, shape, lineStyle = "solid") => {
+      const sorted = [...points].sort((a, b) => a.frequency - b.frequency);
       ctx.strokeStyle = color;
       ctx.lineWidth = 2.5;
 
-      // 선 스타일 지정
       if (lineStyle === "dashed") ctx.setLineDash([6, 4]);
       else ctx.setLineDash([]);
 
-      // UA(무응답)는 선 없이 심볼만
       if (sorted.length > 1 && lineStyle !== "none") {
         ctx.beginPath();
         sorted.forEach((p, i) => {
@@ -242,7 +250,6 @@ export default function AudiogramInput() {
         ctx.stroke();
       }
 
-      // reset to solid for symbols
       ctx.setLineDash([]);
 
       sorted.forEach((p) => {
@@ -278,30 +285,28 @@ export default function AudiogramInput() {
       });
     };
 
-    // AC: 실선, BC: 점선, UA: 심볼만(화살표)
-    drawSeries(leftAC, "#1366d6", "X", "solid");
-    drawSeries(rightAC, "#d61b1b", "O", "solid");
-    drawSeries(leftBC, "#1366d6", ">", "dashed");
-    drawSeries(rightBC, "#d61b1b", "<", "dashed");
-    drawSeries(leftUA, "#1366d6", "↓", "none");
-    drawSeries(rightUA, "#d61b1b", "↓", "none");
-  };
+    drawSeries(data.left.AC, "#1366d6", "X", "solid");
+    drawSeries(data.right.AC, "#d61b1b", "O", "solid");
+    drawSeries(data.left.BC, "#1366d6", ">", "dashed");
+    drawSeries(data.right.BC, "#d61b1b", "<", "dashed");
+    drawSeries(data.left.UA, "#1366d6", "↓", "none");
+    drawSeries(data.right.UA, "#d61b1b", "↓", "none");
+  }, [cssSize, chartRect, freqToX, dbToY, getCanvasPt, data]);
 
-  // --- 이하 이벤트, 유틸리티 및 렌더링 부분 이어짐 ---
-    // === 5. 포인트 근처 클릭 감지 (히트 테스트) ===
-  // 사용자가 클릭한 좌표 주변에 기존 포인트가 있는지 확인
-  const findHit = (x, y, ear, onlyFreq) => {
-    // 검사 종류별로 데이터 집합 선택
-    let list = [];
-    if (ear === "left") {
-      if (selectedTest === "AC") list = leftAC;
-      else if (selectedTest === "BC") list = leftBC;
-      else if (selectedTest === "UA") list = leftUA;
-    } else {
-      if (selectedTest === "AC") list = rightAC;
-      else if (selectedTest === "BC") list = rightBC;
-      else if (selectedTest === "UA") list = rightUA;
-    }
+  // 데이터 변경 시 자동 재그리기 (애니메이션 프레임 기반)
+  useEffect(() => {
+    let frame;
+    const render = () => {
+      draw();
+      frame = requestAnimationFrame(render);
+    };
+    render();
+    return () => cancelAnimationFrame(frame);
+  }, [draw]);
+
+  // === 10. 히트 테스트 (포인트 근처 클릭 감지) ===
+  const findHit = useCallback((x, y, ear, onlyFreq) => {
+    const list = getData(ear, selectedTest);
     let hitIndex = -1;
     list.forEach((p, i) => {
       if (onlyFreq && p.frequency !== onlyFreq) return;
@@ -310,169 +315,105 @@ export default function AudiogramInput() {
       if (d <= HIT_TOLERANCE_PX) hitIndex = i;
     });
     return hitIndex;
-  };
+  }, [getData, selectedTest, getCanvasPt]);
 
-  // === 6. 마우스/터치 이벤트 핸들러 ===
-
-  // ▶ 클릭(포인터 다운): 기존 포인트 클릭 → 드래그 시작 / 빈 곳 → 신규 추가
-  const onCanvasPointerDown = (e) => {
+  // === 11. 이벤트 핸들러 (useCallback으로 최적화) ===
+  
+  const onCanvasPointerDown = useCallback((e) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     const freq = xyToNearestFreq(x);
-
-    // 기존 포인트를 클릭했는지 확인
     const hitIndex = findHit(x, y, selectedEar, freq);
+    
     if (hitIndex !== -1) {
       draggingRef.current = { ear: selectedEar, freq };
       e.currentTarget.setPointerCapture(e.pointerId);
     }
-  };
+  }, [xyToNearestFreq, findHit, selectedEar]);
 
-  // ▶ 포인터 업: 드래그 종료 / 포인트 추가·삭제 토글
-  const onCanvasPointerUp = (e) => {
+  const onCanvasPointerUp = useCallback((e) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     const ear = selectedEar;
 
-    // 드래그 중이었다면 이동 종료
     if (draggingRef.current) {
       const freq = draggingRef.current.freq;
       const db = yToNearestDb(y);
-      updatePoint(ear, { frequency: freq, db });
+      const current = getData(ear, selectedTest);
+      const filtered = current.filter(p => p.frequency !== freq);
+      updateData(ear, selectedTest, [...filtered, { frequency: freq, db }]);
       draggingRef.current = null;
       e.currentTarget.releasePointerCapture(e.pointerId);
       return;
     }
 
-    // 클릭만 한 경우: 포인트 추가/삭제 토글
     const freq = xyToNearestFreq(x);
     const db = yToNearestDb(y);
     const hitIndex = findHit(x, y, ear, freq);
+    const current = getData(ear, selectedTest);
+    
     if (hitIndex !== -1) {
-      removePoint(ear, freq);
+      updateData(ear, selectedTest, current.filter(p => p.frequency !== freq));
     } else {
-      updatePoint(ear, { frequency: freq, db });
+      const filtered = current.filter(p => p.frequency !== freq);
+      updateData(ear, selectedTest, [...filtered, { frequency: freq, db }]);
     }
-  };
+  }, [selectedEar, yToNearestDb, xyToNearestFreq, findHit, getData, selectedTest, updateData]);
 
-  // ▶ 포인터 이동: 드래그 중인 포인트를 따라다니도록 실시간 업데이트
-  const onCanvasPointerMove = (e) => {
+  const onCanvasPointerMove = useCallback((e) => {
     if (!draggingRef.current) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     const freq = draggingRef.current.freq;
     const db = yToNearestDb(y);
-    updatePoint(draggingRef.current.ear, { frequency: freq, db }, true);
-  };
+    const ear = draggingRef.current.ear;
+    const current = getData(ear, selectedTest);
+    const filtered = current.filter(p => p.frequency !== freq);
+    updateData(ear, selectedTest, [...filtered, { frequency: freq, db }]);
+  }, [yToNearestDb, getData, selectedTest, updateData]);
 
-  // ▶ 더블클릭: 해당 지점의 포인트 삭제
-  const onCanvasDoubleClick = (e) => {
+  const onCanvasDoubleClick = useCallback((e) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     const freq = xyToNearestFreq(x);
     const ear = selectedEar;
     const hitIndex = findHit(x, y, ear, freq);
+    
     if (hitIndex !== -1) {
-      removePoint(ear, freq);
+      const current = getData(ear, selectedTest);
+      updateData(ear, selectedTest, current.filter(p => p.frequency !== freq));
     }
-  };
+  }, [xyToNearestFreq, selectedEar, findHit, getData, selectedTest, updateData]);
 
-  // === 7. 데이터 업데이트 / 삭제 유틸리티 ===
-  // 검사 종류별 데이터 업데이트
-  const updatePoint = (ear, pt, silent = false) => {
-    let setter, current;
-    if (ear === "left") {
-      if (selectedTest === "AC") {
-        setter = setLeftAC;
-        current = leftAC;
-      } else if (selectedTest === "BC") {
-        setter = setLeftBC;
-        current = leftBC;
-      } else if (selectedTest === "UA") {
-        setter = setLeftUA;
-        current = leftUA;
-      }
-    } else {
-      if (selectedTest === "AC") {
-        setter = setRightAC;
-        current = rightAC;
-      } else if (selectedTest === "BC") {
-        setter = setRightBC;
-        current = rightBC;
-      } else if (selectedTest === "UA") {
-        setter = setRightUA;
-        current = rightUA;
-      }
-    }
-    const filtered = current.filter((p) => p.frequency !== pt.frequency);
-    setter([...filtered, pt]);
-    if (!silent) draw();
-  };
+  // === 12. 데이터 관리 함수 ===
+  
+  const clearEar = useCallback(() => {
+    updateData(selectedEar, selectedTest, []);
+  }, [selectedEar, selectedTest, updateData]);
 
-  const removePoint = (ear, freq) => {
-    let setter, current;
-    if (ear === "left") {
-      if (selectedTest === "AC") {
-        setter = setLeftAC;
-        current = leftAC;
-      } else if (selectedTest === "BC") {
-        setter = setLeftBC;
-        current = leftBC;
-      } else if (selectedTest === "UA") {
-        setter = setLeftUA;
-        current = leftUA;
-      }
-    } else {
-      if (selectedTest === "AC") {
-        setter = setRightAC;
-        current = rightAC;
-      } else if (selectedTest === "BC") {
-        setter = setRightBC;
-        current = rightBC;
-      } else if (selectedTest === "UA") {
-        setter = setRightUA;
-        current = rightUA;
-      }
-    }
-    setter(current.filter((p) => p.frequency !== freq));
-  };
+  const clearAll = useCallback(() => {
+    setData({
+      left: { AC: [], BC: [], UA: [] },
+      right: { AC: [], BC: [], UA: [] }
+    });
+  }, []);
 
-  const clearEar = () => {
-    if (selectedEar === "left") {
-      if (selectedTest === "AC") setLeftAC([]);
-      else if (selectedTest === "BC") setLeftBC([]);
-      else if (selectedTest === "UA") setLeftUA([]);
-    } else {
-      if (selectedTest === "AC") setRightAC([]);
-      else if (selectedTest === "BC") setRightBC([]);
-      else if (selectedTest === "UA") setRightUA([]);
-    }
-  };
-
-  const clearAll = () => {
-    setLeftAC([]); setRightAC([]);
-    setLeftBC([]); setRightBC([]);
-    setLeftUA([]); setRightUA([]);
-  };
-
-  // === 8. 데이터 내보내기/불러오기 ===
-
-  // ▶ JSON 내보내기: 모든 데이터 세트 저장
-  const exportJSON = () => {
-    const data = {
-      leftAC: [...leftAC].sort((a, b) => a.frequency - b.frequency),
-      rightAC: [...rightAC].sort((a, b) => a.frequency - b.frequency),
-      leftBC: [...leftBC].sort((a, b) => a.frequency - b.frequency),
-      rightBC: [...rightBC].sort((a, b) => a.frequency - b.frequency),
-      leftUA: [...leftUA].sort((a, b) => a.frequency - b.frequency),
-      rightUA: [...rightUA].sort((a, b) => a.frequency - b.frequency),
+  // === 13. 내보내기/불러오기 ===
+  
+  const exportJSON = useCallback(() => {
+    const exportData = {
+      leftAC: [...data.left.AC].sort((a, b) => a.frequency - b.frequency),
+      rightAC: [...data.right.AC].sort((a, b) => a.frequency - b.frequency),
+      leftBC: [...data.left.BC].sort((a, b) => a.frequency - b.frequency),
+      rightBC: [...data.right.BC].sort((a, b) => a.frequency - b.frequency),
+      leftUA: [...data.left.UA].sort((a, b) => a.frequency - b.frequency),
+      rightUA: [...data.right.UA].sort((a, b) => a.frequency - b.frequency),
       timestamp: new Date().toISOString(),
     };
-    const blob = new Blob([JSON.stringify(data, null, 2)], {
+    const blob = new Blob([JSON.stringify(exportData, null, 2)], {
       type: "application/json",
     });
     const url = URL.createObjectURL(blob);
@@ -484,15 +425,14 @@ export default function AudiogramInput() {
       .replaceAll(":", "-")}.json`;
     a.click();
     URL.revokeObjectURL(url);
-  };
+  }, [data]);
 
-  // ▶ PNG 이미지 내보내기: 현재 캔버스를 이미지 파일로 저장 (상단 정보 포함)
-  const exportPNG = () => {
+  const exportPNG = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    // 임시로 상단에 정보 텍스트 표시
+    
     ctx.save();
     ctx.font = "bold 18px Arial";
     ctx.textAlign = "right";
@@ -501,7 +441,7 @@ export default function AudiogramInput() {
     const infoText = `이름: 홍길동 | 생년월일: 860101 | 검사일: ${nowStr}`;
     ctx.fillText(infoText, canvas.width / (window.devicePixelRatio || 1) - 16, 32);
     ctx.restore();
-    // 다운로드
+    
     const a = document.createElement("a");
     a.href = canvas.toDataURL("image/png");
     a.download = `audiogram_${new Date()
@@ -509,77 +449,92 @@ export default function AudiogramInput() {
       .slice(0, 19)
       .replaceAll(":", "-")}.png`;
     a.click();
-    draw(); // 정보텍스트 제거(캔버스 리렌더)
-  };
+    draw();
+  }, [draw]);
 
-  // ▶ PDF 내보내기: 현재 캔버스를 PDF 파일로 저장 (상단 정보 포함)
-  const exportPDF = () => {
+  const exportPDF = useCallback(async () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.save();
-    ctx.font = "bold 18px Arial";
-    ctx.textAlign = "right";
-    ctx.fillStyle = "#333";
-    const nowStr = new Date().toISOString().slice(0, 10);
-    const infoText = `이름: 홍길동 | 생년월일: 860101 | 검사일: ${nowStr}`;
-    ctx.fillText(infoText, canvas.width / (window.devicePixelRatio || 1) - 16, 32);
-    ctx.restore();
-    const dataURL = canvas.toDataURL("image/png");
-    const printWindow = window.open("", "_blank");
-    printWindow.document.write(`
-      <html>
-        <head>
-          <title>청력도 PDF 내보내기</title>
-          <style>
-            body {
-              margin: 0;
-              display: flex;
-              justify-content: center;
-              align-items: center;
-              min-height: 100vh;
-              background: white;
-            }
-            img {
-              max-width: 100%;
-              height: auto;
-            }
-            @media print {
-              img { width: 100%; page-break-inside: avoid; }
-            }
-          </style>
-        </head>
-        <body>
-          <img src="${dataURL}" onload="window.print();" />
-        </body>
-      </html>
-    `);
-    printWindow.document.close();
-    draw(); // 정보텍스트 제거(캔버스 리렌더)
-  };
+    
+    const canvasImg = canvas.toDataURL("image/png");
+    const pdf = new jsPDF({ orientation: "landscape" });
+    const imgProps = pdf.getImageProperties(canvasImg);
+    const pdfWidth = pdf.internal.pageSize.getWidth();
+    const pdfHeight = (imgProps.height * pdfWidth) / imgProps.width;
+    
+    pdf.addImage(canvasImg, "PNG", 0, 0, pdfWidth, pdfHeight);
+    pdf.setFontSize(12);
+    pdf.text(
+      "이름: 홍길동 | 생년월일: 860101 | 검사일: " + new Date().toISOString().slice(0, 10),
+      10,
+      10
+    );
+    pdf.save(`청력도_${new Date().toISOString().slice(0, 10)}.pdf`);
+  }, []);
 
-  // ▶ JSON 파일 불러오기: 이전에 저장한 청력도 불러오기 (모든 데이터 세트)
-  const onImportJSON = async (e) => {
+  // 시스템 인쇄/프린트 다이얼로그 내보내기
+  const exportPrint = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const dataUrl = canvas.toDataURL("image/png");
+
+    // 인쇄용 이미지 생성
+    const img = document.createElement("img");
+    img.src = dataUrl;
+    img.style.position = "fixed";
+    img.style.top = "0";
+    img.style.left = "0";
+    img.style.width = "100vw";
+    img.style.height = "100vh";
+    img.style.objectFit = "contain";
+    img.style.background = "white";
+    img.style.zIndex = "9999";
+    img.style.display = "none"; // 처음에는 숨김
+
+    document.body.appendChild(img);
+
+    img.onload = () => {
+      img.style.display = "block";
+      setTimeout(() => {
+        window.print();
+      }, 300); // 렌더링 후 인쇄
+    };
+
+    window.onafterprint = () => {
+      if (img && img.parentNode) {
+        img.remove();
+      }
+      window.onafterprint = null;
+    };
+  }, []);
+
+  const onImportJSON = useCallback(async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
       const txt = await file.text();
       const parsed = JSON.parse(txt);
-      if (parsed.leftAC) setLeftAC(parsed.leftAC);
-      if (parsed.rightAC) setRightAC(parsed.rightAC);
-      if (parsed.leftBC) setLeftBC(parsed.leftBC);
-      if (parsed.rightBC) setRightBC(parsed.rightBC);
-      if (parsed.leftUA) setLeftUA(parsed.leftUA);
-      if (parsed.rightUA) setRightUA(parsed.rightUA);
+      setData({
+        left: {
+          AC: parsed.leftAC || [],
+          BC: parsed.leftBC || [],
+          UA: parsed.leftUA || []
+        },
+        right: {
+          AC: parsed.rightAC || [],
+          BC: parsed.rightBC || [],
+          UA: parsed.rightUA || []
+        }
+      });
     } catch (err) {
       alert("JSON 파일 형식이 올바르지 않습니다.");
     } finally {
       e.target.value = "";
     }
-  };
+  }, []);
 
-  // === 9. JSX 렌더링 ===
+  // === 14. JSX 렌더링 ===
   return (
     <div className="p-6 bg-gray-50 min-h-screen">
       <div className="mx-auto max-w-6xl bg-white rounded-2xl shadow p-6">
@@ -650,7 +605,7 @@ export default function AudiogramInput() {
               onClick={clearEar}
               className="px-3 py-2 bg-yellow-500 hover:bg-yellow-600 text-white rounded-lg font-semibold"
             >
-              선택 데이터 지우기
+              선택 지우기
             </button>
             <button
               onClick={clearAll}
@@ -662,22 +617,28 @@ export default function AudiogramInput() {
               onClick={exportJSON}
               className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-semibold"
             >
-              JSON 내보내기
+              JSON
             </button>
             <button
               onClick={exportPNG}
               className="px-3 py-2 bg-green-600 hover:bg-green-700 text-white rounded-lg font-semibold"
             >
-              PNG 저장
+              PNG
             </button>
             <button
               onClick={exportPDF}
               className="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-semibold"
             >
-              PDF 내보내기
+              PDF
+            </button>
+            <button
+              onClick={exportPrint}
+              className="px-3 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-lg font-semibold"
+            >
+              인쇄 / PDF 출력
             </button>
             <label className="px-3 py-2 bg-gray-800 hover:bg-black text-white rounded-lg font-semibold cursor-pointer">
-              JSON 불러오기
+              불러오기
               <input
                 type="file"
                 accept="application/json"
@@ -715,16 +676,16 @@ export default function AudiogramInput() {
           <EarTable
             title="왼쪽 귀 데이터"
             color="blue"
-            ac={leftAC}
-            bc={leftBC}
-            ua={leftUA}
+            ac={data.left.AC}
+            bc={data.left.BC}
+            ua={data.left.UA}
           />
           <EarTable
             title="오른쪽 귀 데이터"
             color="red"
-            ac={rightAC}
-            bc={rightBC}
-            ua={rightUA}
+            ac={data.right.AC}
+            bc={data.right.BC}
+            ua={data.right.UA}
           />
         </div>
       </div>
@@ -732,13 +693,14 @@ export default function AudiogramInput() {
   );
 }
 
-// === 보조 컴포넌트: 각 귀별 데이터 표시용 ===
+// === 15. 보조 컴포넌트: 각 귀별 데이터 표시용 ===
 function EarTable({ title, color, ac, bc, ua }) {
   const accent =
     color === "blue" ? "text-blue-700 bg-blue-50" : "text-red-700 bg-red-50";
   const sortedAC = [...ac].sort((a, b) => a.frequency - b.frequency);
   const sortedBC = [...bc].sort((a, b) => a.frequency - b.frequency);
   const sortedUA = [...ua].sort((a, b) => a.frequency - b.frequency);
+  
   return (
     <div>
       <h3 className={`font-bold ${accent.split(" ")[0]} mb-2`}>{title}</h3>
